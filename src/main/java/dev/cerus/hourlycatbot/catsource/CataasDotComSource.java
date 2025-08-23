@@ -28,8 +28,8 @@ public class CataasDotComSource implements CatSource {
                 .build());
         try (final Response response = call.execute()) {
             final JsonObject object = JsonParser.parseString(response.body().string()).getAsJsonObject();
-            final String imageUrl = SOURCE + object.get("_id").getAsString();
-            final String desc = "Image #" + object.get("_id").getAsString();
+            final String imageUrl = SOURCE + object.get("id").getAsString();
+            final String desc = "Image #" + object.get("id").getAsString();
             return new CatImage(imageUrl, desc, SOURCE);
         }
     }
