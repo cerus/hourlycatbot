@@ -3,15 +3,23 @@ package dev.cerus.hourlycatbot;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParser;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import dev.cerus.hourlycatbot.catsource.CatSource;
 import dev.cerus.hourlycatbot.catsource.CataasDotComSource;
 import dev.cerus.hourlycatbot.catsource.TheCatApiDotComSource;
+import dev.cerus.hourlycatbot.discord.DiscordBot;
+import dev.cerus.hourlycatbot.discord.DiscordConfig;
 import dev.cerus.hourlycatbot.mastodon.ClientConfig;
 import dev.cerus.hourlycatbot.mastodon.MastodonClient;
 import dev.cerus.hourlycatbot.mastodon.entity.Application;
 import dev.cerus.hourlycatbot.mastodon.entity.Token;
 import dev.cerus.hourlycatbot.net.Result;
 import dev.cerus.hourlycatbot.openai.OpenAiClient;
+import dev.cerus.hourlycatbot.queue.MysqlPostQueue;
+import dev.cerus.hourlycatbot.queue.PostQueue;
+import dev.cerus.hourlycatbot.task.NewStatusPostTask;
+import dev.cerus.hourlycatbot.task.QueueFillTask;
 import dev.cerus.hourlycatbot.task.StatusPostTask;
 import java.io.File;
 import java.io.FileInputStream;
@@ -19,10 +27,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
+import org.mariadb.jdbc.Driver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,6 +53,14 @@ public class Launcher {
                 System.getenv("CODE"),
                 System.getenv("OPENAI_TOKEN"),
                 System.getenv("OPENAI_DETAIL")
+        );
+        DiscordConfig discordConfig = new DiscordConfig(
+                System.getenv("DISCORD_TOKEN"),
+                Long.parseLong(System.getenv("DISCORD_GUILD")),
+                Long.parseLong(System.getenv("DISCORD_CHANNEL_QUEUE")),
+                Long.parseLong(System.getenv("DISCORD_CHANNEL_ALERTS")),
+                Long.parseLong(System.getenv("DISCORD_ROLE_ALERTS")),
+                Optional.ofNullable(System.getenv("DISCORD_MESSAGE")).map(Long::parseLong).orElse(null)
         );
 
         final OpenAiClient openAiClient = new OpenAiClient(clientConfig);
@@ -64,11 +83,32 @@ public class Launcher {
             source.setup(sourceClient);
         }
 
-        // Run the status post task
-        final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
-        executor.scheduleAtFixedRate(new StatusPostTask(mastodonClient, openAiClient, sourceClient, catSources), 0, 1, TimeUnit.MINUTES);
+        ExecutorService dbExecutor = Executors.newCachedThreadPool();
+        HikariConfig hikariConfig = new HikariConfig();
+        hikariConfig.setJdbcUrl(System.getenv("JDBC_URL"));
+        hikariConfig.setDriverClassName(Driver.class.getName());
+        HikariDataSource dataSource = new HikariDataSource(hikariConfig);
 
-        Runtime.getRuntime().addShutdownHook(new Thread(executor::shutdownNow));
+        PostQueue postQueue = new MysqlPostQueue(dbExecutor, dataSource);
+        DiscordBot discordBot = new DiscordBot(discordConfig, postQueue, openAiClient, sourceClient, catSources);
+        try {
+            discordBot.start();
+        } catch (InterruptedException e) {
+            LOGGER.error("Failed to start bot", e);
+            return;
+        }
+
+        // Run the status post task
+        ScheduledExecutorService executor = Executors.newScheduledThreadPool(2);
+        executor.scheduleAtFixedRate(new NewStatusPostTask(mastodonClient, postQueue, discordBot), 0, 1, TimeUnit.MINUTES);
+        //executor.scheduleAtFixedRate(new QueueFillTask(openAiClient, sourceClient, catSources, postQueue, discordBot), 0, 1, TimeUnit.MINUTES);
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            executor.shutdownNow();
+            dbExecutor.shutdownNow();
+            dataSource.close();
+            discordBot.stop();
+        }));
     }
 
     private static boolean attemptToAuthorize(final MastodonClient client, final String... scopes) throws IOException {
